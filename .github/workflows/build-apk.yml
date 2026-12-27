@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    # Only a new project zip triggers a build, so editing this workflow file
+    # does not start a run on its own.
+    paths:
+      - '*.zip'
 
 permissions:
   contents: write
@@ -30,20 +34,40 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Configure release signing
+        working-directory: src/android
+        env:
+          SIGNING: ${{ secrets.MIQAT_SIGNING_JSON }}
+        run: |
+          if [ -z "$SIGNING" ]; then
+            echo "::error::MIQAT_SIGNING_JSON is missing. Release builds must be signed with the permanent Meeqat keystore; refusing to fall back to a debug key."
+            exit 1
+          fi
+          printf '%s' "$SIGNING" | jq -r .keystore_b64 | base64 -d > miqat-release.jks
+          printf 'storeFile=miqat-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$(printf '%s' "$SIGNING" | jq -r .storePassword)" \
+            "$(printf '%s' "$SIGNING" | jq -r .keyAlias)" \
+            "$(printf '%s' "$SIGNING" | jq -r .keyPassword)" > key.properties
+          test -s miqat-release.jks || { echo "::error::keystore decode failed"; exit 1; }
+          echo "keystore bytes: $(stat -c%s miqat-release.jks)"
+
       - name: Install dependencies
         working-directory: src
         run: flutter pub get
 
       - name: Build release APK
-        id: rel
-        continue-on-error: true
         working-directory: src
         run: flutter build apk --release --target-platform android-arm64 --split-per-abi
 
-      - name: Build debug APK fallback
-        if: steps.rel.outcome == 'failure'
+      - name: Inspect built APK
         working-directory: src
-        run: flutter build apk --debug --target-platform android-arm64
+        run: |
+          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          ls -l "$APK"
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+          "$AAPT2" dump badging "$APK" | head -2
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -6
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -53,7 +77,6 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release APK
-        if: steps.rel.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0-release-${{ github.run_number }}
