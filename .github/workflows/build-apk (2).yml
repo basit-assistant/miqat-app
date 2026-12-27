@@ -1,0 +1,103 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '*.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack project
+        run: |
+          # Build the project zip that was committed most recently.
+          BESTZ=""; BESTT=-1
+          for z in *.zip; do
+            t=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            [ -z "$t" ] && t=0
+            echo "zip $z last committed $t"
+            if [ "$t" -ge "$BESTT" ]; then BESTT=$t; BESTZ=$z; fi
+          done
+          test -n "$BESTZ" || { echo "::error::no zip found in the repository root"; exit 1; }
+          rm -rf /tmp/unz && mkdir -p /tmp/unz
+          unzip -q -o "$BESTZ" -d /tmp/unz
+          PRJ=$(dirname "$(find /tmp/unz -maxdepth 3 -name pubspec.yaml | head -1)")
+          test -n "$PRJ" && test -f "$PRJ/pubspec.yaml" || { echo "::error::no pubspec.yaml inside $BESTZ"; exit 1; }
+          echo "building from $BESTZ -> $PRJ"
+          mkdir -p src && cp -a "$PRJ"/. src/
+          grep -m1 '^version:' src/pubspec.yaml
+          test -f src/android/app/build.gradle.kts || { echo "::error::android project missing"; exit 1; }
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure release signing
+        working-directory: src/android
+        env:
+          SIGNING: ${{ secrets.MIQAT_SIGNING_JSON }}
+        run: |
+          if [ -z "$SIGNING" ]; then
+            echo "::error::MIQAT_SIGNING_JSON is missing. Release builds must be signed with the permanent Meeqat keystore; refusing to fall back to a debug key."
+            exit 1
+          fi
+          printf '%s' "$SIGNING" | jq -r .keystore_b64 | base64 -d > miqat-release.jks
+          printf 'storeFile=miqat-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$(printf '%s' "$SIGNING" | jq -r .storePassword)" \
+            "$(printf '%s' "$SIGNING" | jq -r .keyAlias)" \
+            "$(printf '%s' "$SIGNING" | jq -r .keyPassword)" > key.properties
+          test -s miqat-release.jks || { echo "::error::keystore decode failed"; exit 1; }
+          echo "keystore bytes: $(stat -c%s miqat-release.jks)"
+
+      - name: Install dependencies
+        working-directory: src
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: src
+        run: flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+      - name: Inspect built APK
+        working-directory: src
+        run: |
+          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          ls -l "$APK"
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+          "$AAPT2" dump badging "$APK" | head -3
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -6
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: miqat-apk
+          path: src/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+
+      - name: Publish release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-release-${{ github.run_number }}
+          name: Meeqat 1.0.0 release arm64
+          files: src/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
